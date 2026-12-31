@@ -26,20 +26,25 @@ Under ``tutorials/output/tutorial_01_convert_to_usd_slicer_heart_4d_ct/``:
 - The animated USD named after ``usd_project_name`` (``cardiac_model``); the
   workflow returns the dynamic variant when one was produced, otherwise the
   combined one.
+- With ``--heart-only``, an additional ``cardiac_model_heart.usd`` showing
+  the heart and contrast-enhanced blood.
+- ``--fps`` sets the playback rate of these surface models (default 1.0).
+  The CT copy below keeps its nominal one-second cardiac cycle.
 - ``cardiac_model_with_ct.usd`` - a copy of that USD that also holds the CT phases
   themselves, whole and lossless, in step with the model (about 1 GB of voxels);
   ``monai-physio-view`` shows their slices among the surfaces
-- ``slice_<n>_all_registered.mha`` - each phase registered to the reference,
-  and ``reference_labelmap.mha`` - the reference phase's segmentation
+- Unless ``--no-save-assets`` is set, ``slice_<n>_all_registered.mha`` for each
+  registered phase and ``reference_labelmap.mha`` for the reference segmentation.
 - Screenshots (PNG) for documentation and regression testing:
   - ``slice_<n>_registered_test.png`` - the phase 70% through the series,
-    registered
+    registered (when saved)
   - ``cardiac_model_test.png`` - the assembled contours
 
 Strengths
 ---------
 - Single call (``WorkflowConvertImageToUSD.process()``) runs the full pipeline.
-- Registers on the CPU with ``RegisterImagesGreedy``; no GPU needed for this stage.
+- Uses Greedy by default. ``--registration-method ICON`` selects GPU registration
+  with pretrained weights.
 - Automatically detects contrast enhancement and adjusts segmentation thresholds.
 - Output is Omniverse-ready with anatomical materials (ProcessUSDAnatomy).
 
@@ -73,21 +78,61 @@ Dataset: Slicer-Heart-CT - https://github.com/SlicerHeart/SlicerHeart
 This script expects the ``slice_???.mha`` phase volumes to already exist under
 ``data/Slicer-Heart-CT/``; ``monai-physio-download-data Slicer-Heart-CT``
 downloads the 4D sequence and splits it into those volumes.
+
+To export an additional heart model at 24 frames per second::
+
+    python tutorials/tutorial_01_convert_to_usd_slicer_heart_4d_ct.py \\
+        --registration-method ICON --fps 24 --heart-only --no-save-assets
 """
 
 # Imports
 from __future__ import annotations
 
+import argparse
 import logging
+import math
 from pathlib import Path
+from typing import Optional
 
 import itk
 from parameters_slicer_heart_4d_ct import SLICER_HEART_4D_CT
 
 from monai_physio import (
     ProcessTests,
+    RegisterImagesICON,
     WorkflowConvertImageToUSD,
+    WorkflowConvertVTKToUSD,
 )
+
+
+def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Convert Slicer Heart CT to animated USD."
+    )
+    parser.add_argument(
+        "--registration-method", choices=["Greedy", "ICON"], default="Greedy"
+    )
+    parser.add_argument(
+        "--fps",
+        type=float,
+        default=1.0,
+        help="Surface playback frames per second (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--heart-only",
+        action="store_true",
+        help="Also export the heart and contrast-enhanced blood as a separate USD",
+    )
+    parser.add_argument(
+        "--no-save-assets",
+        action="store_true",
+        help="Skip intermediate registered images and labelmaps",
+    )
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.fps) or args.fps <= 0:
+        parser.error("--fps must be finite and greater than zero")
+    return args
+
 
 # Only run if this script is not imported as a module
 
@@ -102,6 +147,7 @@ if __name__ == "__main__":
     class_name = "tutorial_01_convert_to_usd_slicer_heart_4d_ct"
 
     test_mode = ProcessTests.running_as_test()
+    args = _parse_args([] if test_mode else None)
 
     output_dir = (
         SLICER_HEART_4D_CT.output_directory(test_mode)
@@ -117,7 +163,11 @@ if __name__ == "__main__":
 
     log_level = logging.INFO
 
-    registration_method = SLICER_HEART_4D_CT.registrar(test_mode, log_level=log_level)
+    registration_method = (
+        RegisterImagesICON(log_level=log_level)
+        if args.registration_method == "ICON"
+        else SLICER_HEART_4D_CT.registrar(test_mode, log_level=log_level)
+    )
     segmentation_method = SLICER_HEART_4D_CT.segmenter(test_mode, log_level=log_level)
 
     # Directory setup and data reading
@@ -148,7 +198,8 @@ if __name__ == "__main__":
     )
     workflow.set_surface_reduction_rate(SLICER_HEART_4D_CT.surface_reduction_rate)
     workflow.set_distance_sigma_mm(SLICER_HEART_4D_CT.surface_distance_sigma_mm)
-    workflow.set_save_assets(True)
+    workflow.set_frames_per_second(args.fps)
+    workflow.set_save_assets(not args.no_save_assets)
     workflow.set_save_transforms(False)
 
     # Workflow execution
@@ -168,6 +219,27 @@ if __name__ == "__main__":
     ct_usd_file = output_dir / "cardiac_model_with_ct.usd"
     SLICER_HEART_4D_CT.add_heart_ct(usd_file, ct_usd_file, frame_files)
 
+    if args.heart_only:
+        taxonomy = segmentation_method.taxonomy
+        heart_workflow = WorkflowConvertVTKToUSD(
+            segmenter=segmentation_method, log_level=log_level
+        )
+        heart_workflow.set_label_names(
+            taxonomy.labels_in_group("heart") | taxonomy.labels_in_group("contrast")
+        )
+        heart_workflow.set_appearance("anatomy")
+        heart_workflow.set_separate_by_connectivity(False)
+        heart_workflow.set_frames_per_second(args.fps)
+        heart_results = heart_workflow.process(
+            input_meshes=workflow.transformed_contours["all"],
+            usd_project_name="cardiac_model_heart",
+            output_directory=output_dir,
+        )
+        usd_file = Path(heart_results["usd_file"])
+
+    print("Open in Omniverse:", usd_file)
+    print("Select /World/Camera, enable timeline looping, and press Play.")
+
     # Result saving
     tt = ProcessTests(
         class_name=class_name,
@@ -179,7 +251,7 @@ if __name__ == "__main__":
 
     test_image_num = int(0.7 * len(input_filenames))
     test_image_path = output_dir / f"slice_{test_image_num:03d}_all_registered.mha"
-    if test_image_path.exists():
+    if not args.no_save_assets and test_image_path.exists():
         test_image = itk.imread(str(test_image_path))
         screenshots.append(
             tt.save_screenshot_image_slice(
