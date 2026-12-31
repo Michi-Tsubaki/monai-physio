@@ -266,6 +266,41 @@ def _baseline_tools(
     )
 
 
+def test_heart_usd_options() -> None:
+    """Check surface playback and export settings without running registration."""
+    from tutorial_01_convert_to_usd_slicer_heart_4d_ct import _parse_args
+
+    defaults = _parse_args([])
+    assert defaults.registration_method == "Greedy"
+    assert defaults.fps == 1.0
+    assert not defaults.heart_only
+    assert not defaults.no_save_assets
+
+    args = _parse_args(
+        [
+            "--registration-method",
+            "ICON",
+            "--fps",
+            "24",
+            "--heart-only",
+            "--no-save-assets",
+        ]
+    )
+    assert args.registration_method == "ICON"
+    assert args.fps == 24.0
+    assert args.heart_only and args.no_save_assets
+
+
+@pytest.mark.parametrize("fps", ["0", "-1", "nan", "inf"])
+def test_heart_usd_rejects_invalid_fps(fps: str) -> None:
+    """Reject invalid playback rates before processing any CT volumes."""
+    from tutorial_01_convert_to_usd_slicer_heart_4d_ct import _parse_args
+
+    with pytest.raises(SystemExit) as error:
+        _parse_args(["--fps", fps])
+    assert error.value.code == 2
+
+
 @pytest.mark.tutorial
 @pytest.mark.slow
 class TestTutorial01ConvertToUSDSlicerHeart4DCT:
@@ -281,6 +316,7 @@ class TestTutorial01ConvertToUSDSlicerHeart4DCT:
         assert results["usd_file"], "USD file path should not be empty"
         assert Path(results["usd_file"]).exists(), "USD file should exist"
         assert results["screenshots"], "Tutorial 1 should produce screenshots"
+        assert Usd.Stage.Open(results["usd_file"]).GetTimeCodesPerSecond() == 1.0
         stage = Usd.Stage.Open(results["ct_usd_file"])
         voxels = stage.GetPrimAtPath("/World/Images/heart_ct").GetAttribute(
             attribute_name("PhysioImageAPI", "voxels")
